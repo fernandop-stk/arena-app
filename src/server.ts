@@ -1727,18 +1727,22 @@ interface PromoCodeRecord {
 
 const promoCodesByCode = new Map<string, PromoCodeRecord>();
 let promoCodesLoaded = false;
+let promoCodesPool: ReturnType<typeof getDatabasePoolForIntegrations> = null;
 const normalizePromoCode = (value: unknown): string => `${value ?? ''}`.trim().toUpperCase();
 const normalizePromoRecord = (value: Partial<PromoCodeRecord>): PromoCodeRecord | null => {
   const code = normalizePromoCode(value.code);
   const type = value.type === 'percentage' || value.type === 'fixed' ? value.type : null;
   const amount = Number(value.amount);
-  const normalizeDate = (raw: unknown): string | undefined => {
+  const normalizeDate = (raw: unknown, endOfDay = false): string | undefined => {
     if (!raw) return undefined;
-    const date = new Date(`${raw}`);
+    const rawValue = `${raw}`.trim();
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(rawValue)
+      ? new Date(`${rawValue}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z`)
+      : new Date(rawValue);
     return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
   };
   const startsAtIso = normalizeDate(value.startsAtIso);
-  const endsAtIso = normalizeDate(value.endsAtIso);
+  const endsAtIso = normalizeDate(value.endsAtIso, true);
   if ((value.startsAtIso && !startsAtIso) || (value.endsAtIso && !endsAtIso)) return null;
   if (!code || !type || !Number.isFinite(amount) || amount <= 0 ||
       (type === 'percentage' && amount > 100)) return null;
@@ -1758,20 +1762,128 @@ const normalizePromoRecord = (value: Partial<PromoCodeRecord>): PromoCodeRecord 
     updatedAtIso: value.updatedAtIso || new Date().toISOString(),
   };
 };
+const ensurePromoCodesSchema = async (
+  pool: NonNullable<ReturnType<typeof getDatabasePoolForIntegrations>>,
+): Promise<void> => {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS promo_codes (
+      id TEXT PRIMARY KEY,
+      code TEXT NOT NULL UNIQUE,
+      type TEXT NOT NULL CHECK (type IN ('percentage', 'fixed')),
+      amount NUMERIC(12, 2) NOT NULL,
+      starts_at TIMESTAMPTZ NULL,
+      ends_at TIMESTAMPTZ NULL,
+      usage_limit INTEGER NULL,
+      usage_count INTEGER NOT NULL DEFAULT 0,
+      reason TEXT NULL,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL
+    )
+  `);
+};
+
 const ensurePromoCodesLoaded = async (): Promise<void> => {
   if (promoCodesLoaded) return;
-  promoCodesLoaded = true;
+
+  const pool = getDatabasePoolForIntegrations();
+  if (pool) {
+    try {
+      await ensurePromoCodesSchema(pool);
+      promoCodesPool = pool;
+      const result = await pool.query<{
+        id: string;
+        code: string;
+        type: 'percentage' | 'fixed';
+        amount: number | string;
+        starts_at: Date | string | null;
+        ends_at: Date | string | null;
+        usage_limit: number | null;
+        usage_count: number;
+        reason: string | null;
+        active: boolean;
+        created_at: Date | string;
+        updated_at: Date | string;
+      }>('SELECT * FROM promo_codes');
+
+      result.rows.forEach((row) => {
+        const promo = normalizePromoRecord({
+          id: row.id,
+          code: row.code,
+          type: row.type,
+          amount: Number(row.amount),
+          startsAtIso: row.starts_at ? new Date(row.starts_at).toISOString() : undefined,
+          endsAtIso: row.ends_at ? new Date(row.ends_at).toISOString() : undefined,
+          usageLimit: row.usage_limit ?? undefined,
+          usageCount: row.usage_count,
+          reason: row.reason ?? undefined,
+          active: row.active,
+          createdAtIso: new Date(row.created_at).toISOString(),
+          updatedAtIso: new Date(row.updated_at).toISOString(),
+        });
+        if (promo) promoCodesByCode.set(promo.code, promo);
+      });
+    } catch (error) {
+      promoCodesPool = null;
+      console.warn('No se pudieron cargar los códigos promocionales desde PostgreSQL:', error);
+    }
+  }
+
   try {
     const parsed = JSON.parse(await readFile(promoCodesBackupFilePath, 'utf8')) as unknown;
-    if (Array.isArray(parsed)) parsed.forEach((item) => {
-      const promo = normalizePromoRecord(item as Partial<PromoCodeRecord>);
-      if (promo) promoCodesByCode.set(promo.code, promo);
-    });
-  } catch { /* first run */ }
+    if (Array.isArray(parsed)) {
+      parsed.forEach((item) => {
+        const promo = normalizePromoRecord(item as Partial<PromoCodeRecord>);
+        if (promo && !promoCodesByCode.has(promo.code)) promoCodesByCode.set(promo.code, promo);
+      });
+    }
+  } catch {
+    // El archivo local es opcional; PostgreSQL es la persistencia principal cuando está disponible.
+  }
+
+  promoCodesLoaded = true;
+  if (promoCodesPool && promoCodesByCode.size > 0) {
+    await persistPromoCodes();
+  }
 };
 const persistPromoCodes = async (): Promise<void> => {
   await ensureRuntimeDataDir();
   await writeFile(promoCodesBackupFilePath, JSON.stringify(Array.from(promoCodesByCode.values()), null, 2), 'utf8');
+  if (!promoCodesPool) return;
+
+  await ensurePromoCodesSchema(promoCodesPool);
+  for (const promo of promoCodesByCode.values()) {
+    await promoCodesPool.query(
+      `INSERT INTO promo_codes
+        (id, code, type, amount, starts_at, ends_at, usage_limit, usage_count, reason, active, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       ON CONFLICT (code) DO UPDATE SET
+         id = EXCLUDED.id,
+         type = EXCLUDED.type,
+         amount = EXCLUDED.amount,
+         starts_at = EXCLUDED.starts_at,
+         ends_at = EXCLUDED.ends_at,
+         usage_limit = EXCLUDED.usage_limit,
+         usage_count = EXCLUDED.usage_count,
+         reason = EXCLUDED.reason,
+         active = EXCLUDED.active,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        promo.id,
+        promo.code,
+        promo.type,
+        promo.amount,
+        promo.startsAtIso ?? null,
+        promo.endsAtIso ?? null,
+        promo.usageLimit ?? null,
+        promo.usageCount,
+        promo.reason ?? null,
+        promo.active,
+        promo.createdAtIso,
+        promo.updatedAtIso,
+      ],
+    );
+  }
 };
 const validatePromoCode = async (rawCode: unknown, originalAmountEuro: number): Promise<
   { ok: true; discount: DiscountMetadata; promo: PromoCodeRecord } |
@@ -5412,7 +5524,11 @@ app.delete('/api/admin/promociones/:code', async (req, res) => {
   if (!isAdminRequest(req.headers.cookie).isAdmin) return res.status(401).json({ ok: false, error: 'No autorizado.' });
   await ensurePromoCodesLoaded(); const key = normalizePromoCode(req.params['code']);
   if (!promoCodesByCode.delete(key)) return res.status(404).json({ ok: false, error: 'Promoción no encontrada.' });
-  await persistPromoCodes(); return res.json({ ok: true });
+  await persistPromoCodes();
+  if (promoCodesPool) {
+    await promoCodesPool.query('DELETE FROM promo_codes WHERE code = $1', [key]);
+  }
+  return res.json({ ok: true });
 });
 
 app.post('/api/admin/request-link', async (req, res) => {
